@@ -200,8 +200,11 @@ python3 httpx.py
 ```
 
 If Playwright is missing, the script prints the install hint and exits with
-status 1 the first time a capture starts. Captures can take several seconds per
-host; the output directory and `__pycache__/` are ignored by Git.
+status 1 the first time a capture starts. If Chromium is installed but cannot
+start (usually missing system libraries), the script reports the underlying
+error, prints the install command and stops with status 2 instead of failing
+once per host. Captures can take several seconds per host; the output directory
+and `__pycache__/` are ignored by Git.
 
 ## Output layout
 
@@ -239,8 +242,8 @@ python3 -B -m unittest discover -s tests -p 'test_*.py' -q
 
 Coverage includes CLI output, DNS resolution and brute-force helpers, deep-only
 stages, pipeline streaming, installer guarantees, wordlist integrity, wrapper
-arguments and `httpx.py` paths. Real-tool smoke tests are opt-in and run the
-installed binaries against loopback fixtures:
+arguments, and `httpx.py` paths plus browser launch-error handling. Real-tool
+smoke tests are opt-in and run the installed binaries against loopback fixtures:
 
 ```bash
 SUBENUM_REAL_TOOL_SMOKE=1 python3 -B -m unittest discover -s tests -p 'test_toolchain_smoke.py' -v

@@ -36,6 +36,41 @@ def require_playwright():
     return sync_playwright
 
 
+class BrowserLaunchError(RuntimeError):
+    """Chromium cannot start (missing browser, system libraries, or sandbox)."""
+
+
+# Playwright reports every launch crash with these markers. Retrying the next
+# host cannot help, so the run is aborted instead of failing once per host.
+LAUNCH_FAILURE_MARKERS = (
+    "Target page, context or browser has been closed",
+    "Failed to launch",
+    "Executable doesn't exist",
+    "Host system is missing dependencies",
+    "error while loading shared libraries",
+    "Running as root without --no-sandbox",
+)
+
+
+def is_browser_launch_failure(error):
+    text = str(error)
+    return any(marker in text for marker in LAUNCH_FAILURE_MARKERS)
+
+
+def browser_failure_detail(error):
+    """Return the most useful line from a Playwright launch error."""
+    for line in str(error).splitlines():
+        if "[err]" in line or "error while loading shared libraries" in line:
+            return line.strip()[:400]
+    return str(error).splitlines()[0][:400]
+
+
+def print_browser_install_hint():
+    print("[*] Install Chromium together with its system dependencies:")
+    print("    python3 -m pip install playwright")
+    print("    python3 -m playwright install --with-deps chromium")
+
+
 def save_http_response(domain, url, responses_list):
     """Save HTTP request/response(s) to file"""
 
@@ -247,6 +282,10 @@ def capture_with_browser(url, domain, timeout=6000):
             return False
 
         except Exception as e:
+            if is_browser_launch_failure(e):
+                # The browser itself is broken: abort instead of failing every host.
+                raise BrowserLaunchError(browser_failure_detail(e)) from e
+
             error_msg = str(e).split('\n')[0]  # Get first line of error
             print(f"  [✗] Error visiting {url}: {error_msg}")
 
@@ -340,9 +379,15 @@ def main():
     print("=" * 60)
 
     total_success = 0
-    for file_path in all_files:
-        success = process_domain_file(file_path)
-        total_success += success
+    try:
+        for file_path in all_files:
+            success = process_domain_file(file_path)
+            total_success += success
+    except BrowserLaunchError as error:
+        print(f"\n[!] Chromium could not be started: {error}")
+        print_browser_install_hint()
+        print("[*] Stopping: the remaining hosts are not retried until the browser works.")
+        sys.exit(2)
 
     print("\n" + "=" * 60)
     print(f"[✓] All files processed successfully!")
