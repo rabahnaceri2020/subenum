@@ -867,6 +867,19 @@ function sub_dns() {
             return 0
         fi
 
+        # dnsx -recon issues several queries per host against the small trusted
+        # resolver pool; on large lists it only burns the whole budget and then
+        # fails. Skip it instead of wasting the timeout.
+        local dns_max="${DNS_RECON_MAX_SUBS:-2000}"
+        local dns_subs
+        dns_subs=$(wc -l <"subdomains/subdomains.txt" 2>/dev/null | tr -d ' ')
+        [[ "$dns_subs" =~ ^[0-9]+$ ]] || dns_subs=0
+        if [[ "$dns_max" =~ ^[0-9]+$ ]] && (( dns_max > 0 && dns_subs > dns_max )); then
+            _print_msg WARN "Skipping DNS recon: ${dns_subs} subdomains exceeds DNS_RECON_MAX_SUBS=${dns_max}."
+            end_subfunc "Skipped DNS recon (${dns_subs} subdomains > ${dns_max})" "${FUNCNAME[0]}" "SKIP"
+            return 0
+        fi
+
         print_notice RUN "sub_dns" "collecting DNS records (dnsx -recon)"
         local dns_rc=0
         _collect_dns_records "subdomains/subdomains.txt" "subdomains/subdomains_dnsregs.json" || dns_rc=$?
@@ -1187,12 +1200,17 @@ _generate_permutation_candidates() {
     # Bound the DNS work: resolving tens of millions of candidates costs hours
     # for a handful of new subdomains. Cap the candidate count first, then the
     # byte limit for callers that deliberately set an unlimited count.
-    local max_candidates="${PERMUTATIONS_MAX_CANDIDATES:-1000000}"
-    [[ "$max_candidates" =~ ^[0-9]+$ ]] || max_candidates=1000000
+    local max_candidates="${PERMUTATIONS_MAX_CANDIDATES:-500000}"
+    [[ "$max_candidates" =~ ^[0-9]+$ ]] || max_candidates=500000
 
     if (( max_candidates > 0 )); then
-        _run_permutation_engine "$source_file" | sed '/^\s*$/d' \
-            | head -n "$((max_candidates + 1))" >"$output_file"
+        # gotator gets SIGPIPE when the cap is reached; that is expected and
+        # must not surface as an error-trap entry.
+        (
+            trap - ERR
+            _run_permutation_engine "$source_file" | sed '/^\s*$/d' \
+                | head -n "$((max_candidates + 1))"
+        ) >"$output_file" || true
         local generated
         generated=$(wc -l <"$output_file" 2>/dev/null | tr -d ' ')
         [[ "$generated" =~ ^[0-9]+$ ]] || generated=0
@@ -1203,8 +1221,32 @@ _generate_permutation_candidates() {
             _print_msg WARN "Permutation candidates capped at ${max_candidates}; raise PERMUTATIONS_MAX_CANDIDATES for full coverage."
         fi
     else
-        _run_permutation_engine "$source_file" | sed '/^\s*$/d' | head -c "$PERMUTATIONS_LIMIT" >"$output_file"
+        (
+            trap - ERR
+            _run_permutation_engine "$source_file" | sed '/^\s*$/d' | head -c "$PERMUTATIONS_LIMIT"
+        ) >"$output_file" || true
     fi
+}
+
+# Deterministically sample a bounded hostname list for the O(n^2) engines
+# (regulator and AI permutations). A fixed seed keeps reruns comparable.
+# Usage: _limit_permutation_input <source_file> <output_file> [max_subs]
+_limit_permutation_input() {
+    local source_file="$1"
+    local output_file="$2"
+    local max_subs="${3:-1000}"
+    [[ "$max_subs" =~ ^[0-9]+$ ]] || max_subs=1000
+    local count=0
+    [[ -s "$source_file" ]] && count=$(wc -l <"$source_file" 2>/dev/null | tr -d ' ')
+    [[ "$count" =~ ^[0-9]+$ ]] || count=0
+    if (( max_subs > 0 && count > max_subs )); then
+        awk 'BEGIN{srand(42)} {print rand() "\t" $0}' "$source_file" 2>>"$LOGFILE" \
+            | sort -n | head -n "$max_subs" | cut -f2- >"$output_file" || return 1
+        _print_msg WARN "Permutation input capped at ${max_subs} of ${count} subdomains (raise PERMUTATION_INPUT_MAX_SUBS for more)."
+    else
+        cat "$source_file" >"$output_file" || return 1
+    fi
+    return 0
 }
 
 # Return 0 when the target is small enough for expensive permutations
@@ -1330,12 +1372,42 @@ function sub_regex_permut() {
             return 0
         fi
 
+        # regulator is single-threaded and roughly quadratic: a few thousand
+        # hosts can keep it busy for hours and several GB of RAM. Bound both the
+        # input size and the wall time, then continue with the rest of the scan.
+        local reg_input=".tmp/regulator_input.txt"
+        local reg_timeout="${REGULATOR_TIMEOUT:-5m}"
+        if ! _limit_permutation_input "subdomains/subdomains.txt" "$reg_input" \
+            "${PERMUTATION_INPUT_MAX_SUBS:-1000}"; then
+            end_subfunc "Failed to prepare regulator input" "${FUNCNAME[0]}" "FAIL"
+            return 1
+        fi
+        if [[ ! -s "$reg_input" ]]; then
+            end_subfunc "0 new subs (permutations by regex - no input)" "${FUNCNAME[0]}" "SKIP_NOINPUT"
+            return 0
+        fi
+
+        rm -f ".tmp/${domain}.brute"
+        local reg_rc=0
         # Run regulator in a subshell to avoid CWD pollution
         (
             cd "${tools}/regulator" || exit 1
-            run_command "${tools}/regulator/venv/bin/python3" main.py -t "$domain" -f "${dir}/subdomains/subdomains.txt" -o "${dir}/.tmp/${domain}.brute" \
+            _run_timed_command "$reg_timeout" "${tools}/regulator/venv/bin/python3" main.py \
+                -t "$domain" -f "${dir}/${reg_input}" -o "${dir}/.tmp/${domain}.brute" \
                 2>>"$LOGFILE" >/dev/null
-        )
+        ) || reg_rc=$?
+        if (( reg_rc != 0 )); then
+            # Never resolve/modify anything from a partial or failed run.
+            rm -f ".tmp/${domain}.brute"
+            if (( reg_rc == 124 )); then
+                _print_msg WARN "Regex permutations capped at ${reg_timeout} (exit 124); continuing."
+                end_subfunc "Regex permutations timed out after ${reg_timeout}" "${FUNCNAME[0]}" "SKIP"
+                return 0
+            fi
+            _print_msg WARN "regulator failed (exit ${reg_rc}); continuing."
+            end_subfunc "Regex permutations failed (exit ${reg_rc})" "${FUNCNAME[0]}" "FAIL"
+            return "$reg_rc"
+        fi
 
         # Resolve the generated domains
         if [[ -s ".tmp/${domain}.brute" ]]; then
@@ -1409,9 +1481,35 @@ function sub_ia_permut() {
             return 0
         fi
 
+        # The AI service is network-bound and scales with input size: cap the
+        # sample and enforce a wall-time budget so it cannot stall the run.
+        local ia_input=".tmp/subwiz_input.txt"
+        if ! _limit_permutation_input "subdomains/subdomains.txt" "$ia_input" \
+            "${PERMUTATION_INPUT_MAX_SUBS:-1000}"; then
+            end_subfunc "Failed to prepare AI permutation input" "${FUNCNAME[0]}" "FAIL"
+            return 1
+        fi
+        if [[ ! -s "$ia_input" ]]; then
+            end_subfunc "0 new subs (permutations by IA - no input)" "${FUNCNAME[0]}" "SKIP_NOINPUT"
+            return 0
+        fi
+
         : >.tmp/subwiz.txt
         : >.tmp/subwiz_resolved.txt
-        run_command subwiz -i subdomains/subdomains.txt --no-resolve -o .tmp/subwiz.txt 2>>"$LOGFILE" >/dev/null
+        local ia_rc=0
+        _run_timed_command "${SUBWIZ_TIMEOUT:-5m}" subwiz -i "$ia_input" --no-resolve -o .tmp/subwiz.txt \
+            2>>"$LOGFILE" >/dev/null || ia_rc=$?
+        if (( ia_rc != 0 )); then
+            : >.tmp/subwiz.txt
+            if (( ia_rc == 124 )); then
+                _print_msg WARN "AI permutations capped at ${SUBWIZ_TIMEOUT:-5m} (exit 124); continuing."
+                end_subfunc "AI permutations timed out after ${SUBWIZ_TIMEOUT:-5m}" "${FUNCNAME[0]}" "SKIP"
+                return 0
+            fi
+            _print_msg WARN "subwiz failed (exit ${ia_rc}); continuing."
+            end_subfunc "AI permutations failed (exit ${ia_rc})" "${FUNCNAME[0]}" "FAIL"
+            return "$ia_rc"
+        fi
 
         # Resolve the generated domains
         if [[ -s ".tmp/subwiz.txt" ]]; then

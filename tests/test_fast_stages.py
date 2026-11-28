@@ -59,21 +59,33 @@ _generate_permutation_candidates() {
 }
 subwiz() {
     printf 'subwiz\n' >> "$TEST_EVENTS"
-    local output=""
+    local output="" input=""
     while (($#)); do
-        if [[ "$1" == "-o" ]]; then output="$2"; shift 2; else shift; fi
+        case "$1" in
+            -o) output="$2"; shift 2 ;;
+            -i) input="$2"; shift 2 ;;
+            *) shift ;;
+        esac
     done
+    [[ -n "${SUBWIZ_INPUT_CAPTURE:-}" && -n "$input" ]] && wc -l < "$input" > "$SUBWIZ_INPUT_CAPTURE"
     printf '%s\n' 'ai.example.test' > "$output"
+    return "${SUBWIZ_EXIT:-0}"
 }
 run_command() {
     if [[ "$1" == "$tools/regulator/venv/bin/python3" ]]; then
         printf 'regulator\n' >> "$TEST_EVENTS"
-        local output=""
+        local output="" input=""
         while (($#)); do
-            if [[ "$1" == "-o" ]]; then output="$2"; shift 2; else shift; fi
+            case "$1" in
+                -o) output="$2"; shift 2 ;;
+                -f) input="$2"; shift 2 ;;
+                *) shift ;;
+            esac
         done
+        [[ -n "${REGULATOR_INPUT_CAPTURE:-}" && -n "$input" ]] && wc -l < "$input" > "$REGULATOR_INPUT_CAPTURE"
         printf '%s\n' 'regex.example.test' > "$output"
-    elif [[ "$1" == "subwiz" || "$1" == "dnsx" ]]; then
+        return "${REGULATOR_EXIT:-0}"
+    elif [[ "$1" == "subwiz" || "$1" == "dnsx" || "$1" == "tlsx" ]]; then
         "$@"
     else
         printf 'Unexpected external command: %s\n' "$1" >&2
@@ -83,7 +95,7 @@ run_command() {
 _run_timed_command() {
     printf '%s\n' "$1" > "$TIMEOUT_USED"
     shift
-    "$@"
+    run_command "$@"
 }
 dnsx() {
     printf 'dnsx\n' >> "$TEST_EVENTS"
@@ -198,6 +210,15 @@ class FastStageTests(unittest.TestCase):
             subs_wordlist_big=str(self.big_words),
             TIMEOUT_USED=str(self.work / "timeout-used.txt"),
             DNSX_WORDLIST_USED=str(self.work / "dnsx-wordlist-used.txt"),
+            REGULATOR_INPUT_CAPTURE=str(self.work / "regulator-input-count.txt"),
+            SUBWIZ_INPUT_CAPTURE=str(self.work / "subwiz-input-count.txt"),
+            PERMUTATION_INPUT_MAX_SUBS="1000",
+            REGULATOR_TIMEOUT="5m",
+            SUBWIZ_TIMEOUT="5m",
+            REGULATOR_EXIT="0",
+            SUBWIZ_EXIT="0",
+            DNS_RECON_MAX_SUBS="2000",
+            DNS_RECON_TIMEOUT="15m",
             NOERROR_FIXTURE="",
             NOERROR_EXIT="0",
             DNSX_EXIT="0",
@@ -297,6 +318,40 @@ class FastStageTests(unittest.TestCase):
                 self.assertFalse(self.checkpoint(method).exists())
                 reason = self.work / ".called_fn" / (".status_reason_" + method)
                 self.assertEqual(reason.read_text().strip(), "config")
+
+    def test_regex_permut_caps_input_size_and_uses_timeout(self):
+        self.input.write_text("\n".join(f"s{i}.example.test" for i in range(6)) + "\n")
+        result = self.run_stage("sub_regex_permut", DEEP="true",
+                                PERMUTATION_INPUT_MAX_SUBS="2", REGULATOR_TIMEOUT="3m")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.work / "regulator-input-count.txt").read_text().strip(), "2")
+        self.assertEqual((self.work / "timeout-used.txt").read_text().strip(), "3m")
+        self.assertIn("regulator", self.event_lines())
+        self.assertEqual(self.status("sub_regex_permut"), "OK")
+
+    def test_regex_permut_timeout_marks_stage_skipped_without_resolving(self):
+        result = self.run_stage("sub_regex_permut", DEEP="true", REGULATOR_EXIT="124")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.status("sub_regex_permut"), "SKIP")
+        self.assertTrue(self.checkpoint("sub_regex_permut").exists())
+        self.assertEqual(self.event_lines(), ["regulator"])
+
+    def test_ai_permut_caps_input_size_and_uses_timeout(self):
+        self.input.write_text("\n".join(f"s{i}.example.test" for i in range(6)) + "\n")
+        result = self.run_stage("sub_ia_permut", DEEP="true",
+                                PERMUTATION_INPUT_MAX_SUBS="2", SUBWIZ_TIMEOUT="2m")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.work / "subwiz-input-count.txt").read_text().strip(), "2")
+        self.assertEqual((self.work / "timeout-used.txt").read_text().strip(), "2m")
+        self.assertIn("subwiz", self.event_lines())
+        self.assertEqual(self.status("sub_ia_permut"), "OK")
+
+    def test_dns_recon_skipped_when_target_too_large(self):
+        self.input.write_text("a.example.test\nb.example.test\n")
+        result = self.run_stage("sub_dns", DEEP="true", DNS_RECON_MAX_SUBS="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.status("sub_dns"), "SKIP")
+        self.assertEqual(self.event_lines(), [])
 
     def test_default_skips_do_not_block_later_deep_execution(self):
         for method in DEEP_STAGES:
