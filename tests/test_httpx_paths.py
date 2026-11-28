@@ -103,6 +103,31 @@ class HttpxLaunchFailureTests(unittest.TestCase):
         detail = self.module.browser_failure_detail(RuntimeError(message))
         self.assertIn("libatk-1.0.so.0", detail)
 
+    def test_late_response_events_fall_back_to_goto_result(self):
+        class FakeResponse:
+            url = "http://example.test/"
+            status = 200
+            headers = {"content-type": "text/html"}
+            request = object()
+
+            def text(self):
+                return "<html>ok</html>"
+
+        captured = []
+        self.module.record_main_response(captured, FakeResponse())
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["url"], "http://example.test/")
+        self.assertEqual(captured[0]["status"], 200)
+        self.assertEqual(captured[0]["body"], "<html>ok</html>")
+
+        # An already-captured document must not be duplicated.
+        self.module.record_main_response(captured, FakeResponse())
+        self.assertEqual(len(captured), 1)
+
+        # A failed navigation passes None and adds nothing.
+        self.module.record_main_response(captured, None)
+        self.assertEqual(len(captured), 1)
+
     def test_main_aborts_with_install_hint_instead_of_failing_every_host(self):
         module = self.module
         with tempfile.TemporaryDirectory() as tmp:

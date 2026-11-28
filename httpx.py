@@ -71,6 +71,37 @@ def print_browser_install_hint():
     print("    python3 -m playwright install --with-deps chromium")
 
 
+def response_body(response):
+    """Return a response body, tolerating binary or missing payloads."""
+    try:
+        return response.text()
+    except Exception:
+        return ""
+
+
+def record_main_response(captured_responses, main_response):
+    """Ensure goto()'s document response is present when events arrive late.
+
+    Playwright dispatches ``response`` events asynchronously; immediately after
+    ``page.goto()`` the handler list can still be empty. ``goto()`` returns the
+    main document response, so add it as a fallback without duplicating an
+    entry that was already captured.
+    """
+    if main_response is None:
+        return
+    target = main_response.url.rstrip('/')
+    for response in captured_responses:
+        if response['url'].rstrip('/') == target:
+            return
+    captured_responses.insert(0, {
+        'url': main_response.url,
+        'status': main_response.status,
+        'headers': main_response.headers,
+        'body': response_body(main_response),
+        'request': main_response.request,
+    })
+
+
 def save_http_response(domain, url, responses_list):
     """Save HTTP request/response(s) to file"""
 
@@ -189,12 +220,25 @@ def capture_with_browser(url, domain, timeout=6000):
 
             page.on('response', capture_response)
 
+            main_response = None
             try:
                 # Use domcontentloaded to get responses
-                page.goto(url, timeout=timeout, wait_until='domcontentloaded')
+                main_response = page.goto(url, timeout=timeout, wait_until='domcontentloaded')
             except Exception as e:
                 # Allow some common errors
                 pass
+
+            # Give the page a moment to finish delivering response events, then
+            # fall back to goto()'s return value for the main document.
+            try:
+                page.wait_for_load_state("load", timeout=min(timeout, 3000))
+            except Exception:
+                pass
+            try:
+                page.wait_for_timeout(250)
+            except Exception:
+                pass
+            record_main_response(captured_responses, main_response)
 
             # Filter and process captured responses
             responses_to_save = []
