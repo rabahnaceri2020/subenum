@@ -59,11 +59,11 @@ class HttpxPathTests(unittest.TestCase):
         base, data, output = [Path(item) for item in json.loads(result.stdout)]
         return base, data, output
 
-    def test_defaults_are_relative_to_the_repository(self):
+    def test_defaults_are_repo_data_and_opt_response(self):
         base, data, output = self.load()
         self.assertEqual(base, ROOT)
         self.assertEqual(data, ROOT / "data")
-        self.assertEqual(output, ROOT / "response")
+        self.assertEqual(output, Path("/opt/response"))
 
     def test_environment_overrides_are_honoured(self):
         _, data, output = self.load(HTTPX_DATA_DIR="/tmp/custom-data",

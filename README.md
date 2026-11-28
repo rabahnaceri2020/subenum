@@ -25,7 +25,7 @@ utility (`httpx.py`).
 - Linux (Debian/Ubuntu, RHEL or Arch) or macOS; Bash 4+
 - Go toolchain, `python3`, `uv`, `git`, `curl`, `jq`
 - massdns (built by the installer) and a regulator virtualenv for deep regex permutations
-- Playwright + Chromium **only** for `httpx.py`
+- Playwright + Chromium for `httpx.py` (installed by `install.sh`)
 
 ## Installation
 
@@ -46,8 +46,10 @@ cd subenum
 | `--dry-run` | Print what would run without changing anything |
 
 The full install also downloads the SecLists top-5,000 list (normal mode) and the
-3,000,000-entry n0kovo list (deep mode), and installs a nightly **02:00**
-`nuclei-templates` pull cron (flock-protected). See
+3,000,000-entry n0kovo list (deep mode), installs a nightly **02:00**
+`nuclei-templates` pull cron (flock-protected), installs **Playwright + Chromium**
+(with the OS libraries Chromium needs) for `httpx.py`, and creates the capture
+directory **`/opt/response`**. `--tools` performs the same browser setup. See
 [resources/wordlists/README.md](resources/wordlists/README.md) for wordlist details.
 
 ## Quick start
@@ -157,11 +159,11 @@ checkout. No hardcoded host paths:
 | Path | Default | Override |
 |---|---|---|
 | Input directory | `<repo>/data` | `HTTPX_DATA_DIR` |
-| Output directory | `<repo>/response` | `HTTPX_RESPONSE_DIR` |
+| Output directory | **`/opt/response`** | `HTTPX_RESPONSE_DIR` |
 
 Both environment variables accept absolute or `~` paths.
 
-**Output layout:** `response/<domain>/<host>` — a text file containing:
+**Output layout:** `/opt/response/<domain>/<host>` — a text file containing:
 
 ```text
 HTTP/1.1 302 Found
@@ -199,12 +201,13 @@ cd subenum
 python3 httpx.py
 ```
 
-If Playwright is missing, the script prints the install hint and exits with
-status 1 the first time a capture starts. If Chromium is installed but cannot
-start (usually missing system libraries), the script reports the underlying
-error, prints the install command and stops with status 2 instead of failing
-once per host. Captures can take several seconds per host; the output directory
-and `__pycache__/` are ignored by Git.
+`install.sh` provides this setup automatically. If Playwright is missing, the
+script prints the install hint and exits with status 1 the first time a capture
+starts. If Chromium is installed but cannot start (usually missing system
+libraries), the script reports the underlying error, prints the install command
+and stops with status 2 instead of failing once per host. Captures can take
+several seconds per host; they are written outside the repository
+(`/opt/response`), and `__pycache__/` is ignored by Git.
 
 ## Output layout
 
@@ -222,7 +225,7 @@ data/<domain>.jsurls      unique JavaScript URLs from Katana
 data/<domain>.tokens      credential findings
 data/<domain>.nuclei      full Nuclei findings
 
-response/<domain>/<host>  headless-browser captures (httpx.py)
+/opt/response/<domain>/<host>  headless-browser captures (httpx.py)
 ```
 
 ## Configuration

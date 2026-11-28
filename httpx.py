@@ -3,9 +3,9 @@
 Headless Browser HTTP Response Capture Script
 Captures full HTTP request/response using headless browser for all domains in data/*.all files
 
-Paths are resolved from this script's directory (the repository root), so the
-script works from any checkout. Override them with HTTPX_DATA_DIR and
-HTTPX_RESPONSE_DIR when needed.
+Input comes from this script's directory (the repository root), so the script
+works from any checkout. Captures are written to /opt/response by default.
+Override the directories with HTTPX_DATA_DIR and HTTPX_RESPONSE_DIR when needed.
 """
 
 import os
@@ -15,11 +15,11 @@ import json
 from pathlib import Path
 from urllib.parse import urlparse
 
-# Repo-relative defaults: <repo>/data holds the wrapper's *.txt.all files and
-# <repo>/response receives the captured responses.
+# <repo>/data holds the wrapper's *.txt.all files; captured responses go to
+# /opt/response unless HTTPX_RESPONSE_DIR points somewhere else.
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("HTTPX_DATA_DIR", BASE_DIR / "data")).expanduser().resolve()
-OUTPUT_DIR = Path(os.environ.get("HTTPX_RESPONSE_DIR", BASE_DIR / "response")).expanduser().resolve()
+OUTPUT_DIR = Path(os.environ.get("HTTPX_RESPONSE_DIR", "/opt/response")).expanduser().resolve()
 
 try:
     from playwright.sync_api import sync_playwright

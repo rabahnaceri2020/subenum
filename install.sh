@@ -65,6 +65,9 @@ TOOLS_ONLY=${TOOLS_ONLY:-false}
 TEMPLATES_ONLY=${TEMPLATES_ONLY:-false}
 REPAIR_DEPS=${REPAIR_DEPS:-false}
 
+# httpx.py headless-browser capture output directory
+RESPONSE_DIR=${RESPONSE_DIR:-/opt/response}
+
 # nuclei-templates checkout (used by script.sh full nuclei scan)
 NUCLEI_TEMPLATES_DIR=${NUCLEI_TEMPLATES_DIR:-/opt/nuclei-templates}
 NUCLEI_TEMPLATES_REPO=${NUCLEI_TEMPLATES_REPO:-https://github.com/projectdiscovery/nuclei-templates}
@@ -596,19 +599,79 @@ function install_uv() {
     command -v uv >/dev/null 2>&1 || { msg_err "[!] uv installation failed"; return 1; }
 }
 
+# Install Playwright + Chromium for httpx.py response capture.
+# Chromium also needs its OS libraries, otherwise it crashes while launching
+# ("Target page, context or browser has been closed") for every host.
+function install_browser_capture() {
+    if [[ $DRY_RUN == "true" ]]; then
+        printf "%s\n" "[DRY-RUN] would install Playwright + Chromium (with OS libraries) and use ${RESPONSE_DIR}"
+        return 0
+    fi
+
+    if ! command -v python3 >/dev/null 2>&1; then
+        msg_err "[!] python3 is required for Playwright"
+        return 1
+    fi
+
+    local launch_check='from playwright.sync_api import sync_playwright; p = sync_playwright().start(); b = p.chromium.launch(headless=True); b.close(); p.stop()'
+
+    if python3 -c 'import playwright' >/dev/null 2>&1 && python3 -c "$launch_check" >/dev/null 2>&1; then
+        msg_ok "Playwright + Chromium already available"
+    else
+        # Debian/Ubuntu Python installations are externally managed (PEP 668).
+        local -a pip_flags=()
+        local marker
+        for marker in /usr/lib/python3*/EXTERNALLY-MANAGED /usr/lib64/python3*/EXTERNALLY-MANAGED; do
+            if [[ -e "$marker" ]]; then
+                pip_flags+=(--break-system-packages)
+                break
+            fi
+        done
+        if ! q python3 -m pip install --disable-pip-version-check "${pip_flags[@]}" playwright; then
+            msg_err "[!] Playwright installation failed; install python3-pip and retry"
+            return 1
+        fi
+        if [[ -f /etc/debian_version ]]; then
+            q python3 -m playwright install --with-deps chromium || {
+                msg_err "[!] Chromium installation failed"
+                return 1
+            }
+        else
+            q python3 -m playwright install chromium || {
+                msg_err "[!] Chromium installation failed"
+                return 1
+            }
+        fi
+        if ! q python3 -c "$launch_check"; then
+            msg_warn "[!] Chromium installed but failed to launch; run: python3 -m playwright install --with-deps chromium"
+            return 1
+        fi
+        msg_ok "Playwright + Chromium installed"
+    fi
+
+    q $SUDO mkdir -p "$RESPONSE_DIR" || return 1
+    if [[ -n "${SUDO:-}" ]]; then
+        $SUDO chown "$(id -u):$(id -g)" "$RESPONSE_DIR" 2>/dev/null || true
+    fi
+    if [[ ! -w "$RESPONSE_DIR" ]]; then
+        msg_warn "[!] ${RESPONSE_DIR} is not writable; set HTTPX_RESPONSE_DIR to a writable directory"
+    fi
+    msg_ok "Headless capture output: ${RESPONSE_DIR}"
+}
+
 # System packages per OS (only what the subdomain toolchain needs)
 function install_system_packages() {
     if [[ -f /etc/debian_version ]]; then
         q $SUDO apt-get update -y || return $?
-        q $SUDO apt-get install -y --no-remove python3 python3-venv python3-dev pkg-config build-essential gcc make cmake git curl libpcap-dev wget zip gzip pv dnsutils jq ca-certificates || return $?
+        q $SUDO apt-get install -y --no-remove python3 python3-venv python3-dev python3-pip pkg-config build-essential gcc make cmake git curl libpcap-dev wget zip gzip pv dnsutils jq ca-certificates || return $?
         install_uv || return $?
     elif [[ -f /etc/redhat-release ]]; then
         q $SUDO yum groupinstall "Development Tools" -y || return $?
         q $SUDO yum install -y epel-release || return $?
-        q $SUDO yum install -y python3 python3-devel pkgconf-pkg-config gcc make cmake git curl libpcap wget zip gzip pv bind-utils jq ca-certificates || return $?
+        q $SUDO yum install -y python3 python3-devel python3-pip pkgconf-pkg-config gcc make cmake git curl libpcap wget zip gzip pv bind-utils jq ca-certificates || return $?
         install_uv || return $?
     elif [[ -f /etc/arch-release ]]; then
-        q $SUDO pacman -Sy --noconfirm python pkgconf base-devel gcc make cmake git curl libpcap wget zip gzip pv bind jq ca-certificates || return $?
+        q $SUDO pacman -Sy --noconfirm python python-pip pkgconf base-devel gcc make cmake git curl libpcap wget zip gzip pv bind jq ca-certificates || return $?
         install_uv || return $?
     elif [[ $IS_MAC == "True" ]]; then
         if ! command -v brew &>/dev/null; then
@@ -620,7 +683,7 @@ function install_system_packages() {
             q uv tool update-shell || return $?
         fi
     elif [[ -f /etc/os-release ]]; then
-        q $SUDO yum install -y python3 python3-devel pkgconf-pkg-config gcc make cmake git curl libpcap wget zip gzip pv bind-utils jq ca-certificates || return $?
+        q $SUDO yum install -y python3 python3-devel python3-pip pkgconf-pkg-config gcc make cmake git curl libpcap wget zip gzip pv bind-utils jq ca-certificates || return $?
         install_uv || return $?
     else
         printf "%b[!] Unsupported OS. Please install dependencies manually.%b\n" "$bred" "$reset"
@@ -747,6 +810,7 @@ function initial_setup() {
         export PATH="${HOME}/.local/bin:${PATH}"
         install_tools || return $?
         setup_nuclei_templates || return $?
+        with_spinner "Installing Playwright/Chromium for httpx.py" install_browser_capture || return $?
         return
     fi
 
@@ -772,9 +836,12 @@ function initial_setup() {
     find "${GOPATH}/bin" -type f -perm -u+x -exec strip -s {} \; 2>/dev/null || true
     find "${GOPATH}/bin" -type f -perm -u+x -exec $SUDO cp {} /usr/local/bin/ \; 2>/dev/null || true
 
+    with_spinner "Installing Playwright/Chromium for httpx.py" install_browser_capture || return $?
+
     printf "%bFinished!%b\n" "$bgreen" "$reset"
     printf "%b#######################################################################%b\n" "$bgreen" "$reset"
     printf "Run: %b./subenum.sh -d example.com%b\n" "$bgreen" "$reset"
+    printf "Capture responses: %bpython3 httpx.py%b (output: %s)\n" "$bgreen" "$reset" "$RESPONSE_DIR"
 }
 
 function show_additional_help() {
@@ -797,6 +864,8 @@ Installs ONLY subdomain enumeration tools:
   uv:   subwiz, dnsvalidator
   Repos: massdns (built), regulator (venv)
   Plus: resolvers, default + big subdomain wordlists
+  Browser: Playwright + Chromium for httpx.py headless capture
+           (responses saved to /opt/response by default)
   Templates: nuclei-templates cloned to /opt/nuclei-templates with a nightly
              git pull cron (02:00, flock-protected)
 USAGE

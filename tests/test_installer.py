@@ -49,6 +49,7 @@ class InstallerTests(unittest.TestCase):
         text = SOURCE.read_text().replace("/usr/local/bin/massdns", str(self.dest))
         text = text.replace("/usr/local/go", str(self.root / "unused-go"))
         text = text.replace("/etc/debian_version", str(self.root / "debian"))
+        text = text.replace("/opt/response", str(self.root / "opt-response"))
         # CLI script execution loads mocks explicitly, independent of Bash's
         # SSH-specific startup rules. An unset variable tests the deny fallback.
         text = text.replace("#!/bin/bash\n", '#!/bin/bash\n'
@@ -102,6 +103,18 @@ cp() {
     [[ $FAIL != missing-copy ]] || return 0
     [[ $2 == "$HOME/installed-massdns" ]] || return 97
     /bin/cp "$@"
+}
+python3() {
+    # install.sh sets IFS to newline/tab, so join explicitly for logging and
+    # dispatch on the first two words instead of "$*".
+    record "python3 $(printf '%s ' "$@")"
+    case "$1 $2" in
+        "-m pip") [[ $FAIL != pip-playwright ]] || { echo 'pip-playwright diagnostic' >&2; return 30; } ;;
+        "-c import") [[ $FAIL != playwright-import ]] || return 31 ;;
+        "-m playwright") [[ $FAIL != browser-install ]] || return 32 ;;
+        "-c from"*) [[ $FAIL != browser-launch ]] || return 33 ;;
+        *) return 34 ;;
+    esac
 }
 for forbidden in go git curl wget crontab notify subfinder yum pacman brew sudo; do
     eval "$forbidden() { record 'FORBIDDEN $forbidden'; return 97; }"
@@ -229,6 +242,36 @@ done
         self.assertIn("python3-dev", self.call_text())
         self.assertIn("pkg-config", self.call_text())
         self.assertIn("--no-remove", self.call_text())
+
+    def test_browser_capture_installs_playwright_and_chromium_deps(self):
+        p = self.run_shell("install_browser_capture")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        calls = self.call_text()
+        self.assertIn("python3 -m pip install", calls)
+        self.assertIn("playwright", calls)
+        self.assertIn("python3 -m playwright install --with-deps chromium", calls)
+        self.assertTrue((self.root / "opt-response").is_dir())
+        self.assertIn("Headless capture output", p.stdout)
+
+    def test_browser_capture_reports_pip_failure(self):
+        p = self.run_shell("install_browser_capture", "pip-playwright")
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("Playwright installation failed", p.stdout + p.stderr)
+        self.assertNotIn("playwright install", self.call_text())
+
+    def test_browser_capture_reports_launch_failure(self):
+        p = self.run_shell("install_browser_capture", "browser-launch")
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("failed to launch", p.stdout + p.stderr)
+        self.assertNotIn("Headless capture output", p.stdout)
+
+    def test_browser_capture_dry_run_only_prints_plan(self):
+        p = self.run_shell("DRY_RUN=true; install_browser_capture")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.call_text(), "")
+        self.assertIn("[DRY-RUN]", p.stdout)
+        self.assertIn("playwright", p.stdout.lower())
+        self.assertFalse((self.root / "opt-response").exists())
 
     def test_build_failures_have_honest_counts_and_no_ready(self):
         for failure, repo in (("make", "massdns"), ("copy", "massdns"),
