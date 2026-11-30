@@ -9,6 +9,7 @@ DOMAIN_LIST="$BASE/domains.txt"
 SUBENUM_SCRIPT="$BASE/subenum.sh"
 RECON_DIR="${PIPELINE_RECON_DIR:-$BASE/Recon}"
 OUT_DIR="${PIPELINE_OUT_DIR:-$BASE/data}"
+DOMAIN_LOCK_DIR="${PIPELINE_DOMAIN_LOCK_DIR:-$BASE/.domain-locks}"
 
 # Additional subenum flags, e.g. "--only sub_passive,sub_crt".
 # The wrapper's --deep option overrides method selection with all methods.
@@ -166,10 +167,15 @@ if [[ ! -f "$DOMAIN_LIST" ]]; then
 fi
 
 # --- Domain-overlap guard -------------------------------------------------
-# Two instances scanning the SAME domain corrupt that domain's Recon/ state, so
-# refuse to start when the target list overlaps a domain a live instance is
-# already scanning. Unlimited *disjoint* runs are always allowed.
-#   PIPELINE_ALLOW_OVERLAP=1   force start even when lists overlap
+# Same-domain collisions are prevented per domain by .domain-locks/ (see the
+# domain loop), so overlapping runs may share the workspace safely.
+# Default: continue in the SHARED workspace (one status line, no blocking).
+#   PIPELINE_ISOLATE=1       run in an isolated Recon.<list>/ + data.<list>/
+#   PIPELINE_WAIT=1          queue instead: wait silently, start when free
+#   PIPELINE_FAIL_FAST=1     old behaviour: print error and exit 1
+#   PIPELINE_QUIET=1         no status lines
+#   PIPELINE_ALLOW_OVERLAP=1 force start without per-domain locks (risk)
+#   PIPELINE_WAIT_INTERVAL=60 seconds between queue checks
 RUNS_DIR="$BASE/.running"
 mkdir -p "$RUNS_DIR" 2>/dev/null || true
 RUN_FILE="$RUNS_DIR/$$"
@@ -194,7 +200,7 @@ if [[ "${PIPELINE_ALLOW_OVERLAP:-0}" != "1" ]]; then
     _overlap=$(_find_overlap)
     if [[ -n "$_overlap" ]]; then
         if [[ "${PIPELINE_FAIL_FAST:-0}" == "1" ]]; then
-            [[ "${PIPELINE_QUIET:-0}" != "1" ]] && { echo "ERROR: $_overlap" >&2; echo "Options: isolated workspace (default), PIPELINE_WAIT=1 (queue), PIPELINE_ALLOW_OVERLAP=1 (force)." >&2; }
+            [[ "${PIPELINE_QUIET:-0}" != "1" ]] && { echo "ERROR: $_overlap" >&2; echo "Options: shared workspace (default), PIPELINE_ISOLATE=1, PIPELINE_WAIT=1, PIPELINE_ALLOW_OVERLAP=1 (force)." >&2; }
             exit 1
         fi
         if [[ "${PIPELINE_WAIT:-0}" == "1" ]]; then
@@ -205,13 +211,15 @@ if [[ "${PIPELINE_ALLOW_OVERLAP:-0}" != "1" ]]; then
                 _overlap=$(_find_overlap)
             done
             [[ "${PIPELINE_QUIET:-0}" != "1" && "$_announced" == "1" ]] && log "Blockers finished - starting run"
-        else
+        elif [[ "${PIPELINE_ISOLATE:-0}" == "1" ]]; then
             _slug=$(basename "$DOMAIN_LIST" | sed 's/\.[^.]*$//' | tr -cd 'A-Za-z0-9._-')
             [[ -n "$_slug" ]] || _slug="default"
             OUT_DIR="$BASE/data.$_slug"
             RECON_DIR="$BASE/Recon.$_slug"
             mkdir -p "$OUT_DIR" "$RECON_DIR" 2>/dev/null || true
             [[ "${PIPELINE_QUIET:-0}" != "1" ]] && log "Overlap detected ($_overlap) - running in isolated workspace: $RECON_DIR and $OUT_DIR"
+        else
+            [[ "${PIPELINE_QUIET:-0}" != "1" ]] && log "Overlap detected ($_overlap) - continuing in the shared workspace (per-domain locks prevent conflicts)"
         fi
     fi
 fi
@@ -230,6 +238,23 @@ fi
 
 pipeline_status=0
 for domain in $(awk 'NF && !seen[$0]++' "$DOMAIN_LIST"); do
+    # Per-domain lock: concurrent runs may share the workspace; each domain is
+    # scanned by ONE instance at a time. Default: wait on this domain only;
+    # PIPELINE_DOMAIN_WAIT=0 skips busy domains instead.
+    if [[ "${PIPELINE_ALLOW_OVERLAP:-0}" != "1" ]]; then
+        _dlock=$(printf '%s' "$domain" | tr -cd 'A-Za-z0-9._-')
+        [[ -n "$_dlock" ]] || _dlock="default"
+        mkdir -p "$DOMAIN_LOCK_DIR" 2>/dev/null || true
+        exec 8>"$DOMAIN_LOCK_DIR/${_dlock}.lock" || { log "ERROR: cannot open domain lock for $domain"; continue; }
+        if [[ "${PIPELINE_DOMAIN_WAIT:-1}" == "1" ]]; then
+            flock -x 8 || { log "ERROR: cannot lock domain $domain"; exec 8>&-; continue; }
+        else
+            if ! flock -n 8; then
+                [[ "${PIPELINE_QUIET:-0}" != "1" ]] && log "SKIP $domain: another instance is scanning it right now (set PIPELINE_DOMAIN_WAIT=1 to wait)"
+                exec 8>&-; continue
+            fi
+        fi
+    fi
     log "Working on $domain"
 
     # Clean up bug files at the START of each domain iteration
@@ -342,6 +367,7 @@ for domain in $(awk 'NF && !seen[$0]++' "$DOMAIN_LIST"); do
             notify_file -data "$OUT_DIR/$domain.nuclei" -id "$NOTIFY_ID_BUGS" -bulk
         fi
     fi
+    [[ "${PIPELINE_ALLOW_OVERLAP:-0}" != "1" ]] && exec 8>&- 2>/dev/null || true
 done
 
 # Pull the latest subenum changes after the run
