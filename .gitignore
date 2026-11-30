@@ -13,3 +13,5 @@ resources/wordlists/subdomains_big.txt
 .pipeline.lock
 response/
 __pycache__/
+.pipeline.*.lock
+.running/

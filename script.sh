@@ -20,7 +20,7 @@ DEEP_MODE=false
 HEARTBEAT_INTERVAL="${HEARTBEAT_INTERVAL:-30}"
 
 # run `git pull` in the subenum repo after the domain loop finishes
-GIT_PULL_AFTER_RUN=true
+GIT_PULL_AFTER_RUN="${GIT_PULL_AFTER_RUN:-true}"
 
 # httpx
 HTTPX_TIMEOUT=5
@@ -116,13 +116,23 @@ if [[ "$DEEP_MODE" == true ]]; then
     SUBENUM_CLI_OPTS=(--deep --only all --check-tools)
 fi
 
-# One pipeline at a time: concurrent runs halve each other's DNS throughput.
-LOCK_FILE="$BASE/.pipeline.lock"
-if command -v flock >/dev/null 2>&1; then
+# Locking. Default: one run per target list (lock file auto-named after the list).
+#   PIPELINE_LOCK=/path/x.lock   use that exact lock file
+#   PIPELINE_LOCK=none           disable locking entirely (unlimited concurrent runs)
+if [[ "${PIPELINE_LOCK:-}" == "none" ]]; then
+    LOCK_FILE=""
+elif [[ -n "${PIPELINE_LOCK:-}" ]]; then
+    LOCK_FILE="$PIPELINE_LOCK"
+else
+    _lock_slug=$(basename "$DOMAIN_LIST" | tr -cd "A-Za-z0-9._-")
+    [[ -n "$_lock_slug" ]] || _lock_slug="default"
+    LOCK_FILE="$BASE/.pipeline.${_lock_slug}.lock"
+fi
+if [[ -n "$LOCK_FILE" ]] && command -v flock >/dev/null 2>&1; then
     exec 9>"$LOCK_FILE" || { echo "ERROR: cannot open lock file: $LOCK_FILE" >&2; exit 1; }
     if ! flock -n 9; then
-        echo "ERROR: another subenum pipeline run is already active (lock: $LOCK_FILE)." >&2
-        echo "Wait for it to finish, or stop the running wrapper first." >&2
+        echo "ERROR: another run is already active for list '$DOMAIN_LIST' (lock: $LOCK_FILE)." >&2
+        echo "Use PIPELINE_LOCK=none to run anyway, or wait for it to finish." >&2
         exit 1
     fi
 fi
@@ -131,6 +141,33 @@ mkdir -p "$OUT_DIR" || { echo "ERROR: Cannot create output directory: $OUT_DIR" 
 if [[ ! -f "$DOMAIN_LIST" ]]; then
     echo "ERROR: domain list not found: $DOMAIN_LIST (use -l <file>)" >&2
     exit 1
+fi
+
+# --- Domain-overlap guard -------------------------------------------------
+# Two instances scanning the SAME domain corrupt that domain's Recon/ state, so
+# refuse to start when the target list overlaps a domain a live instance is
+# already scanning. Unlimited *disjoint* runs are always allowed.
+#   PIPELINE_ALLOW_OVERLAP=1   force start even when lists overlap
+RUNS_DIR="$BASE/.running"
+mkdir -p "$RUNS_DIR" 2>/dev/null || true
+RUN_FILE="$RUNS_DIR/$$"
+printf '%s\n' "$DOMAIN_LIST" > "$RUN_FILE" 2>/dev/null || true
+trap 'rm -f "$RUN_FILE" 2>/dev/null' EXIT
+if [[ "${PIPELINE_ALLOW_OVERLAP:-0}" != "1" ]]; then
+    for _f in "$RUNS_DIR"/*; do
+        [[ -f "$_f" && "$_f" != "$RUN_FILE" ]] || continue
+        _opid=$(basename "$_f")
+        if ! kill -0 "$_opid" 2>/dev/null; then rm -f "$_f"; continue; fi
+        _olist=$(head -1 "$_f" 2>/dev/null || true)
+        [[ -f "$_olist" ]] || continue
+        _dup=$(comm -12 <(sort -u "$DOMAIN_LIST" 2>/dev/null) <(sort -u "$_olist" 2>/dev/null) | head -3 | tr '\n' ' ')
+        if [[ -n "$_dup" ]]; then
+            echo "ERROR: target overlap with running instance PID $_opid (list: $_olist): $_dup" >&2
+            echo "Those domains are being scanned right now; running would corrupt Recon/<domain>." >&2
+            echo "Use a disjoint list, wait for it to finish, or set PIPELINE_ALLOW_OVERLAP=1 to force." >&2
+            exit 1
+        fi
+    done
 fi
 
 log "Target list: $DOMAIN_LIST"
@@ -156,7 +193,7 @@ for domain in $(cat "$DOMAIN_LIST"); do
     rm -rf -- "$RECON_DIR/$domain/.called_fn" 2>/dev/null || true
 
     # Run subenum (streamed live to the terminal and appended to the log)
-    LOG_FILE="/var/log/recon.log"
+    LOG_FILE="${PIPELINE_LOG:-/var/log/recon.log}"
     if [[ ! -w /var/log ]]; then
         LOG_FILE="$BASE/logs/recon.log"
         mkdir -p "$BASE/logs"
