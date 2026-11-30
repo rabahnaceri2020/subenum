@@ -128,13 +128,35 @@ else
     [[ -n "$_lock_slug" ]] || _lock_slug="default"
     LOCK_FILE="$BASE/.pipeline.${_lock_slug}.lock"
 fi
+# Locking. Default: one run per target list (lock file auto-named after the list);
+# a second run on the same list WAITS for the first instead of failing.
+#   PIPELINE_LOCK=/path/x.lock   use that exact lock file
+#   PIPELINE_LOCK=none           disable locking entirely (unlimited concurrent runs)
+#   PIPELINE_FAIL_FAST=1         fail instead of waiting when the lock is held
+if [[ "${PIPELINE_LOCK:-}" == "none" ]]; then
+    LOCK_FILE=""
+elif [[ -n "${PIPELINE_LOCK:-}" ]]; then
+    LOCK_FILE="$PIPELINE_LOCK"
+else
+    _lock_slug=$(basename "$DOMAIN_LIST" | tr -cd "A-Za-z0-9._-")
+    [[ -n "$_lock_slug" ]] || _lock_slug="default"
+    LOCK_FILE="$BASE/.pipeline.${_lock_slug}.lock"
+fi
 if [[ -n "$LOCK_FILE" ]] && command -v flock >/dev/null 2>&1; then
     exec 9>"$LOCK_FILE" || { echo "ERROR: cannot open lock file: $LOCK_FILE" >&2; exit 1; }
-    if ! flock -n 9; then
-        echo "ERROR: another run is already active for list '$DOMAIN_LIST' (lock: $LOCK_FILE)." >&2
-        echo "Use PIPELINE_LOCK=none to run anyway, or wait for it to finish." >&2
-        exit 1
-    fi
+    _lockann=0
+    while ! flock -n 9; do
+        if [[ "${PIPELINE_FAIL_FAST:-0}" == "1" ]]; then
+            [[ "${PIPELINE_QUIET:-0}" != "1" ]] && echo "ERROR: another run is already active for list '$DOMAIN_LIST' (lock: $LOCK_FILE)." >&2
+            exit 1
+        fi
+        if [[ "${PIPELINE_QUIET:-0}" != "1" && "$_lockann" == "0" ]]; then
+            log "Another run is active for list '$DOMAIN_LIST' - waiting for it to finish"
+            _lockann=1
+        fi
+        sleep "${PIPELINE_WAIT_INTERVAL:-60}"
+    done
+    [[ "${PIPELINE_QUIET:-0}" != "1" && "$_lockann" == "1" ]] && log "Lock acquired - starting run"
 fi
 
 mkdir -p "$OUT_DIR" || { echo "ERROR: Cannot create output directory: $OUT_DIR" >&2; exit 1; }
@@ -154,6 +176,7 @@ RUN_FILE="$RUNS_DIR/$$"
 printf '%s\n' "$DOMAIN_LIST" > "$RUN_FILE" 2>/dev/null || true
 trap 'rm -f "$RUN_FILE" 2>/dev/null' EXIT
 if [[ "${PIPELINE_ALLOW_OVERLAP:-0}" != "1" ]]; then
+    _announced=0
     while :; do
         _overlap=""
         for _f in "$RUNS_DIR"/*; do
@@ -169,18 +192,17 @@ if [[ "${PIPELINE_ALLOW_OVERLAP:-0}" != "1" ]]; then
             fi
         done
         [[ -z "$_overlap" ]] && break
-        if [[ "${PIPELINE_WAIT:-0}" == "1" ]]; then
-            [[ "${PIPELINE_QUIET:-0}" != "1" ]] && log "Overlap: $_overlap - waiting ${PIPELINE_WAIT_INTERVAL:-60}s, then retrying"
-            sleep "${PIPELINE_WAIT_INTERVAL:-60}"
-            continue
+        if [[ "${PIPELINE_FAIL_FAST:-0}" == "1" ]]; then
+            [[ "${PIPELINE_QUIET:-0}" != "1" ]] && { echo "ERROR: $_overlap" >&2; echo "Options: wait (default), PIPELINE_ALLOW_OVERLAP=1 (force)." >&2; }
+            exit 1
         fi
-        if [[ "${PIPELINE_QUIET:-0}" != "1" ]]; then
-            echo "ERROR: $_overlap" >&2
-            echo "Those domains are being scanned right now; running would corrupt Recon/<domain>." >&2
-            echo "Options: PIPELINE_WAIT=1 (queue and start when free), PIPELINE_QUIET=1 (fail silently), PIPELINE_ALLOW_OVERLAP=1 (force)." >&2
+        if [[ "${PIPELINE_QUIET:-0}" != "1" && "$_announced" == "0" ]]; then
+            log "Waiting for other pipeline(s) to finish: $_overlap (checking every ${PIPELINE_WAIT_INTERVAL:-60}s)"
+            _announced=1
         fi
-        exit 1
+        sleep "${PIPELINE_WAIT_INTERVAL:-60}"
     done
+    [[ "${PIPELINE_QUIET:-0}" != "1" && "$_announced" == "1" ]] && log "Blockers finished - starting run"
 fi
 
 log "Target list: $DOMAIN_LIST"
