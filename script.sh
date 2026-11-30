@@ -154,19 +154,32 @@ RUN_FILE="$RUNS_DIR/$$"
 printf '%s\n' "$DOMAIN_LIST" > "$RUN_FILE" 2>/dev/null || true
 trap 'rm -f "$RUN_FILE" 2>/dev/null' EXIT
 if [[ "${PIPELINE_ALLOW_OVERLAP:-0}" != "1" ]]; then
-    for _f in "$RUNS_DIR"/*; do
-        [[ -f "$_f" && "$_f" != "$RUN_FILE" ]] || continue
-        _opid=$(basename "$_f")
-        if ! kill -0 "$_opid" 2>/dev/null; then rm -f "$_f"; continue; fi
-        _olist=$(head -1 "$_f" 2>/dev/null || true)
-        [[ -f "$_olist" ]] || continue
-        _dup=$(comm -12 <(sort -u "$DOMAIN_LIST" 2>/dev/null) <(sort -u "$_olist" 2>/dev/null) | head -3 | tr '\n' ' ')
-        if [[ -n "$_dup" ]]; then
-            echo "ERROR: target overlap with running instance PID $_opid (list: $_olist): $_dup" >&2
-            echo "Those domains are being scanned right now; running would corrupt Recon/<domain>." >&2
-            echo "Use a disjoint list, wait for it to finish, or set PIPELINE_ALLOW_OVERLAP=1 to force." >&2
-            exit 1
+    while :; do
+        _overlap=""
+        for _f in "$RUNS_DIR"/*; do
+            [[ -f "$_f" && "$_f" != "$RUN_FILE" ]] || continue
+            _opid=$(basename "$_f")
+            if ! kill -0 "$_opid" 2>/dev/null; then rm -f "$_f"; continue; fi
+            _olist=$(head -1 "$_f" 2>/dev/null || true)
+            [[ -f "$_olist" ]] || continue
+            _dup=$(comm -12 <(sort -u "$DOMAIN_LIST" 2>/dev/null) <(sort -u "$_olist" 2>/dev/null) | head -3 | tr '\n' ' ')
+            if [[ -n "$_dup" ]]; then
+                _overlap="target overlap with running instance PID $_opid (list: $_olist): $_dup"
+                break
+            fi
+        done
+        [[ -z "$_overlap" ]] && break
+        if [[ "${PIPELINE_WAIT:-0}" == "1" ]]; then
+            [[ "${PIPELINE_QUIET:-0}" != "1" ]] && log "Overlap: $_overlap - waiting ${PIPELINE_WAIT_INTERVAL:-60}s, then retrying"
+            sleep "${PIPELINE_WAIT_INTERVAL:-60}"
+            continue
         fi
+        if [[ "${PIPELINE_QUIET:-0}" != "1" ]]; then
+            echo "ERROR: $_overlap" >&2
+            echo "Those domains are being scanned right now; running would corrupt Recon/<domain>." >&2
+            echo "Options: PIPELINE_WAIT=1 (queue and start when free), PIPELINE_QUIET=1 (fail silently), PIPELINE_ALLOW_OVERLAP=1 (force)." >&2
+        fi
+        exit 1
     done
 fi
 
