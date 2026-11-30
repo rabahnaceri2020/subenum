@@ -7,8 +7,8 @@
 BASE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DOMAIN_LIST="$BASE/domains.txt"
 SUBENUM_SCRIPT="$BASE/subenum.sh"
-RECON_DIR="$BASE/Recon"
-OUT_DIR="$BASE/data"
+RECON_DIR="${PIPELINE_RECON_DIR:-$BASE/Recon}"
+OUT_DIR="${PIPELINE_OUT_DIR:-$BASE/data}"
 
 # Additional subenum flags, e.g. "--only sub_passive,sub_crt".
 # The wrapper's --deep option overrides method selection with all methods.
@@ -176,9 +176,8 @@ RUN_FILE="$RUNS_DIR/$$"
 printf '%s\n' "$DOMAIN_LIST" > "$RUN_FILE" 2>/dev/null || true
 trap 'rm -f "$RUN_FILE" 2>/dev/null' EXIT
 if [[ "${PIPELINE_ALLOW_OVERLAP:-0}" != "1" ]]; then
-    _announced=0
-    while :; do
-        _overlap=""
+    _find_overlap() {
+        local _f _opid _olist _dup
         for _f in "$RUNS_DIR"/*; do
             [[ -f "$_f" && "$_f" != "$RUN_FILE" ]] || continue
             _opid=$(basename "$_f")
@@ -187,22 +186,34 @@ if [[ "${PIPELINE_ALLOW_OVERLAP:-0}" != "1" ]]; then
             [[ -f "$_olist" ]] || continue
             _dup=$(comm -12 <(sort -u "$DOMAIN_LIST" 2>/dev/null) <(sort -u "$_olist" 2>/dev/null) | head -3 | tr '\n' ' ')
             if [[ -n "$_dup" ]]; then
-                _overlap="target overlap with running instance PID $_opid (list: $_olist): $_dup"
-                break
+                printf 'target overlap with running instance PID %s (list: %s): %s' "$_opid" "$_olist" "$_dup"
+                return
             fi
         done
-        [[ -z "$_overlap" ]] && break
+    }
+    _overlap=$(_find_overlap)
+    if [[ -n "$_overlap" ]]; then
         if [[ "${PIPELINE_FAIL_FAST:-0}" == "1" ]]; then
-            [[ "${PIPELINE_QUIET:-0}" != "1" ]] && { echo "ERROR: $_overlap" >&2; echo "Options: wait (default), PIPELINE_ALLOW_OVERLAP=1 (force)." >&2; }
+            [[ "${PIPELINE_QUIET:-0}" != "1" ]] && { echo "ERROR: $_overlap" >&2; echo "Options: isolated workspace (default), PIPELINE_WAIT=1 (queue), PIPELINE_ALLOW_OVERLAP=1 (force)." >&2; }
             exit 1
         fi
-        if [[ "${PIPELINE_QUIET:-0}" != "1" && "$_announced" == "0" ]]; then
-            log "Waiting for other pipeline(s) to finish: $_overlap (checking every ${PIPELINE_WAIT_INTERVAL:-60}s)"
-            _announced=1
+        if [[ "${PIPELINE_WAIT:-0}" == "1" ]]; then
+            _announced=0
+            while [[ -n "$_overlap" ]]; do
+                [[ "${PIPELINE_QUIET:-0}" != "1" && "$_announced" == "0" ]] && { log "Waiting for other pipeline(s) to finish: $_overlap (checking every ${PIPELINE_WAIT_INTERVAL:-60}s)"; _announced=1; }
+                sleep "${PIPELINE_WAIT_INTERVAL:-60}"
+                _overlap=$(_find_overlap)
+            done
+            [[ "${PIPELINE_QUIET:-0}" != "1" && "$_announced" == "1" ]] && log "Blockers finished - starting run"
+        else
+            _slug=$(basename "$DOMAIN_LIST" | sed 's/\.[^.]*$//' | tr -cd 'A-Za-z0-9._-')
+            [[ -n "$_slug" ]] || _slug="default"
+            OUT_DIR="$BASE/data.$_slug"
+            RECON_DIR="$BASE/Recon.$_slug"
+            mkdir -p "$OUT_DIR" "$RECON_DIR" 2>/dev/null || true
+            [[ "${PIPELINE_QUIET:-0}" != "1" ]] && log "Overlap detected ($_overlap) - running in isolated workspace: $RECON_DIR and $OUT_DIR"
         fi
-        sleep "${PIPELINE_WAIT_INTERVAL:-60}"
-    done
-    [[ "${PIPELINE_QUIET:-0}" != "1" && "$_announced" == "1" ]] && log "Blockers finished - starting run"
+    fi
 fi
 
 log "Target list: $DOMAIN_LIST"
@@ -218,7 +229,7 @@ if [[ ! -s "$WORDLIST_FILE" && -s "${WORDLIST_FILE}.gz" ]]; then
 fi
 
 pipeline_status=0
-for domain in $(cat "$DOMAIN_LIST"); do
+for domain in $(awk 'NF && !seen[$0]++' "$DOMAIN_LIST"); do
     log "Working on $domain"
 
     # Clean up bug files at the START of each domain iteration
@@ -240,7 +251,7 @@ for domain in $(cat "$DOMAIN_LIST"); do
         echo "$(date '+%Y-%m-%d %H:%M:%S') - Starting subenum for $domain"
         echo "========================================"
     } >> "$LOG_FILE"
-    ( set -o pipefail; bash "$SUBENUM_SCRIPT" -d "$domain" $SUBENUM_OPTS "${SUBENUM_CLI_OPTS[@]}" 2>&1 | tee -a "$LOG_FILE" ) &
+    ( set -o pipefail; bash "$SUBENUM_SCRIPT" -d "$domain" -o "$RECON_DIR" $SUBENUM_OPTS "${SUBENUM_CLI_OPTS[@]}" 2>&1 | tee -a "$LOG_FILE" ) &
     if wait_with_heartbeat $! "subenum" "$start_time" "$domain"; then
         :
     else

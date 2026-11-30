@@ -15,3 +15,5 @@ response/
 __pycache__/
 .pipeline.*.lock
 .running/
+Recon.*/
+data.*/
