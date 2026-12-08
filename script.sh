@@ -38,7 +38,7 @@ NUCLEI_STATS_INTERVAL=60
 NUCLEI_EXCLUDE_TAGS="ssl"
 NUCLEI_EXCLUDE_SEVERITY="info"
 NUCLEI_EXCLUDE_IDS="wp-user-enum,erlang-daemon,CVE-2017-5487,git-mailmap,missing-csp,dns-rebinding,self-signed-ssl,mismatched-ssl,expired-ssl,weak-cipher-suites,unauthenticated-varnish-cache-purge"
-NUCLEI_EXTRA_OPTS="-silent -stats -nc"
+NUCLEI_EXTRA_OPTS="-silent -stats -nc -c 10 -bs 10 -jsc 20 -pc 10"   # capped: default 25/25/120/25 pulled ~3.9GB RSS and got OOM-killed
 
 # notify
 NOTIFY_ID_HTTPX="httpx"
