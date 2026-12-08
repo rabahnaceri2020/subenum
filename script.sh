@@ -40,6 +40,21 @@ NUCLEI_EXCLUDE_SEVERITY="info"
 NUCLEI_EXCLUDE_IDS="wp-user-enum,erlang-daemon,CVE-2017-5487,git-mailmap,missing-csp,dns-rebinding,self-signed-ssl,mismatched-ssl,expired-ssl,weak-cipher-suites,unauthenticated-varnish-cache-purge"
 NUCLEI_EXTRA_OPTS="-silent -stats -nc -c 10 -bs 10 -jsc 20 -pc 10"   # capped: default 25/25/120/25 pulled ~3.9GB RSS and got OOM-killed
 
+# Run memory-hungry tools in their own memory-capped cgroup so an OOM kill
+# takes out only that tool, never the whole tmux pane / calling shell.
+# systemd-run --pipe (not --scope) because both nuclei calls read stdin.
+NUCLEI_MEM_MAX="${NUCLEI_MEM_MAX:-2G}"
+NUCLEI_SWAP_MAX="${NUCLEI_SWAP_MAX:-0}"   # 0 = cap is a hard limit (no swap absorption)
+nuclei_capped() {
+    if command -v systemd-run >/dev/null 2>&1; then
+        systemd-run --pipe --quiet \
+            -p MemoryMax="$NUCLEI_MEM_MAX" -p MemorySwapMax="$NUCLEI_SWAP_MAX" \
+            -- nuclei "$@"
+    else
+        nuclei "$@"
+    fi
+}
+
 # notify
 NOTIFY_ID_HTTPX="httpx"
 NOTIFY_ID_TOKENS="tokens"
@@ -344,7 +359,7 @@ for domain in $(awk 'NF && !seen[$0]++' "$DOMAIN_LIST"); do
     if [[ -s "$OUT_DIR/$domain.jsurls" ]]; then
         log "Scanning for credentials with nuclei..."
         start_time=$(date +%s)
-        nuclei -silent -nc -l "$OUT_DIR/$domain.jsurls" -id credentials-disclosure | tee "$OUT_DIR/$domain.tokens" &
+        nuclei_capped -silent -nc -l "$OUT_DIR/$domain.jsurls" -id credentials-disclosure | tee "$OUT_DIR/$domain.tokens" &
         wait_with_heartbeat $! "nuclei credentials" "$start_time"
         elapsed=$(($(date +%s) - start_time))
         log "Credentials scan completed (${elapsed}s)"
@@ -359,7 +374,7 @@ for domain in $(awk 'NF && !seen[$0]++' "$DOMAIN_LIST"); do
     elif [[ -s "$OUT_DIR/$domain.httpx" ]]; then
         log "Running full nuclei scan..."
         start_time=$(date +%s)
-        cut -d " " -f 1 "$OUT_DIR/$domain.httpx" | nuclei -t "$NUCLEI_TEMPLATES" $NUCLEI_EXTRA_OPTS -si "$NUCLEI_STATS_INTERVAL" -etags "$NUCLEI_EXCLUDE_TAGS" -es "$NUCLEI_EXCLUDE_SEVERITY" -eid "$NUCLEI_EXCLUDE_IDS" | tee "$OUT_DIR/$domain.nuclei" &
+        cut -d " " -f 1 "$OUT_DIR/$domain.httpx" | nuclei_capped -t "$NUCLEI_TEMPLATES" $NUCLEI_EXTRA_OPTS -si "$NUCLEI_STATS_INTERVAL" -etags "$NUCLEI_EXCLUDE_TAGS" -es "$NUCLEI_EXCLUDE_SEVERITY" -eid "$NUCLEI_EXCLUDE_IDS" | tee "$OUT_DIR/$domain.nuclei" &
         wait_with_heartbeat $! "nuclei" "$start_time"
         elapsed=$(($(date +%s) - start_time))
         log "Full nuclei scan completed (${elapsed}s)"
